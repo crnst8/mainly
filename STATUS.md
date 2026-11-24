@@ -1,5 +1,6 @@
 ---
 summary: Self-hosted webmail client (React + Fastify + Postgres + MCP) that mirrors IMAP metadata into Postgres and serves every read from it.
+brief: The latest release is live and running well. Next is connecting it to your mail server so new mail arrives instantly.
 state: active
 priority: 1
 updated: 2026-11-16
