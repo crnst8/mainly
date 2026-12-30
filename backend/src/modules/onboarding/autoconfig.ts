@@ -16,7 +16,10 @@
 import { Resolver } from 'node:dns/promises';
 import { one } from '../../db/index.ts';
 import type { Autoconfig } from '../../contract/types.ts';
-import { assertPublicHost } from '../../lib/net-guard.ts';
+import { guardedFetch } from '../../lib/guarded-fetch.ts';
+
+/** Real documents are a few kilobytes. */
+const AUTOCONFIG_MAX = 64 * 1024;
 
 const resolver = new Resolver({ timeout: 3000, tries: 2 });
 
@@ -111,7 +114,7 @@ async function fromSrv(domain: string, address: string): Promise<Autoconfig | nu
  *
  * Two things keep it one:
  *
- *  - Each host is checked before it is dialled, by the same guard the account
+ *  - Each host is checked as it is dialled, by the same guard the account
  *    wizard and the unsubscribe path use. Without it, `you@127.0.0.1:9200`
  *    reached an internal port, and `you@localtest.me` reached loopback through
  *    a perfectly ordinary public DNS record.
@@ -123,25 +126,23 @@ async function fromMozillaAutoconfig(domain: string, address: string): Promise<A
   const hosts = [`autoconfig.${domain}`, domain];
 
   for (const host of hosts) {
-    // A host we will not contact is not an error worth reporting: discovery is
-    // best-effort, and the wizard falls through to `guess` either way.
-    try {
-      await assertPublicHost(host, `The autoconfig host ${host}`);
-    } catch {
-      continue;
-    }
     const url =
       host === domain
         ? `https://${host}/.well-known/autoconfig/mail/config-v1.1.xml`
         : `https://${host}/mail/config-v1.1.xml`;
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(3000), redirect: 'manual' });
+      const res = await guardedFetch(url, {
+        timeoutMs: 3000,
+        maxBytes: AUTOCONFIG_MAX,
+        label: `The autoconfig host ${host}`,
+      });
       if (!res.ok) continue;
-      const xml = await res.text();
+      const xml = res.body.toString('utf8');
       const parsed = parseAutoconfigXml(xml, address);
       if (parsed) return parsed;
     } catch {
-      // Every one of these is expected to fail for most domains.
+      // Every one of these is expected to fail for most domains, and a host the
+      // guard refuses is no different: the wizard falls through to `guess`.
     }
   }
   return null;

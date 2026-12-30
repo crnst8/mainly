@@ -28,7 +28,11 @@ import { refreshThreads } from '../../sync/threads.ts';
 import { syncNow } from '../../sync/engine.ts';
 import { ensureBody, fetchAttachment, type CachedBody } from '../../sync/bodies.ts';
 import { toPreview } from '../../sync/parse.ts';
+import { parseAddrHeader } from '../../lib/address.ts';
 import { learnFromMove } from '../../filter/training.ts';
+
+/** Most messages one call with an agent token may change. */
+const TOKEN_MAX_IDS = 200;
 
 export async function messageRoutes(app: FastifyInstance): Promise<void> {
   // A POST that reads. The verb is a transport detail, so the scope is declared
@@ -121,7 +125,10 @@ export async function messageRoutes(app: FastifyInstance): Promise<void> {
     '/messages/actions',
     async (req, reply) => {
       const { ids, action } = req.body;
-      if (!ids?.length) throw badRequest('ids is required');
+      if (!Array.isArray(ids) || !ids.length) throw badRequest('ids is required');
+      // The MCP server has the same cap, but a token works without the MCP server.
+      if (req.actor.kind === 'token' && ids.length > TOKEN_MAX_IDS)
+        throw badRequest(`An API token can change at most ${TOKEN_MAX_IDS} messages per call`);
       if (!action || !['flag', 'move', 'copy', 'delete', 'label', 'snooze'].includes(action.type))
         throw badRequest('Unknown message action');
       if (action.type === 'flag') {
@@ -459,8 +466,8 @@ function toMessage(r: MessageRow, fetched: CachedBody | null = null): Message {
     cc: r.cc_addrs ?? [],
     // Neither is indexed — nothing queries them — so both come off the parsed
     // body's headers, which means they are populated exactly when a body is.
-    bcc: parseAddrHeader(fetched?.headers ?? r.headers, 'bcc'),
-    replyTo: parseAddrHeader(fetched?.headers ?? r.headers, 'reply-to'),
+    bcc: parseAddrHeader((fetched?.headers ?? r.headers)?.bcc),
+    replyTo: parseAddrHeader((fetched?.headers ?? r.headers)?.['reply-to']),
     subject: r.subject,
     // Old index rows may predate HTML sniffing. Keep every reader/thread path
     // on the same plain-text preview contract as the list query.
@@ -487,30 +494,4 @@ function toMessage(r: MessageRow, fetched: CachedBody | null = null): Message {
     hasBlockedRemoteContent: fetched?.hasBlockedRemote ?? r.has_blocked_remote ?? false,
     bodyError: fetched?.error ?? null,
   };
-}
-
-/**
- * Addresses out of a raw header line.
- *
- * Deliberately forgiving and deliberately small: this runs on headers we already
- * parsed and stored, and the only consumers are the reader's Bcc line and the
- * composer's reply-to default. Anything it cannot read becomes an address with
- * no display name, which is what the UI would show anyway.
- */
-function parseAddrHeader(headers: Record<string, string> | null, key: string): Addr[] {
-  const raw = headers?.[key];
-  if (!raw) return [];
-  const out: Addr[] = [];
-  // Split on commas outside quotes, so `"Smith, John" <j@x>` stays one entry.
-  for (const part of raw.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)) {
-    const angled = /<([^<>@\s]+@[^<>\s]+)>/.exec(part);
-    const address = (angled?.[1] ?? /[^\s<>,]+@[^\s<>,]+/.exec(part)?.[0])?.toLowerCase();
-    if (!address) continue;
-    const name = part
-      .slice(0, angled ? part.indexOf('<') : part.length)
-      .trim()
-      .replace(/^"|"$/g, '');
-    out.push({ name: name || null, address });
-  }
-  return out;
 }

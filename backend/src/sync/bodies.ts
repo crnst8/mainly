@@ -22,17 +22,20 @@
 
 import type { ImapFlow } from 'imapflow';
 import { simpleParser, type ParsedMail } from 'mailparser';
-import sanitizeHtml from 'sanitize-html';
 import { one, query } from '../db/index.ts';
 import { notFound, upstream } from '../lib/errors.ts';
 import type { Attachment } from '../contract/types.ts';
 import { toPreview } from './parse.ts';
 import { connect, type AccountCredentials } from './pool.ts';
+import { sanitiseHtml } from './sanitise.ts';
 
 /** Inline images are embedded as data: URIs up to this size. Past it the reader
  *  shows an attachment row instead — a 4MB base64 blob inside an HTML column is
  *  not a body, it is a denial of service against our own reader. */
 const INLINE_IMAGE_MAX = 512 * 1024;
+/** And across the message. One small image referenced ten thousand times is a
+ *  small email and a five-gigabyte string. */
+const INLINE_TOTAL_MAX = 8 * 1024 * 1024;
 /** A single message larger than this is not worth parsing to display. */
 const SOURCE_MAX = 30 * 1024 * 1024;
 
@@ -46,119 +49,7 @@ export interface CachedBody {
   error: string | null;
 }
 
-/* ── Sanitiser ─────────────────────────────────────────────────────────────── */
-
-/**
- * The allow-list.
- *
- * Absent on purpose: `script`, `style`, `object`, `embed`, `form`, `input`,
- * `iframe`, `link`, `meta`, `base`. `style` is excluded as a *tag* — a
- * stylesheet inside the body can position an element over the app's own chrome —
- * while the `style` *attribute* is kept, because without it a great deal of real
- * mail renders as unformatted soup.
- */
-const SANITISE: sanitizeHtml.IOptions = {
-  allowedTags: [
-    'a', 'abbr', 'address', 'area', 'article', 'aside', 'b', 'bdi', 'bdo', 'big',
-    'blockquote', 'br', 'caption', 'center', 'cite', 'code', 'col', 'colgroup',
-    'dd', 'del', 'details', 'dfn', 'div', 'dl', 'dt', 'em', 'figcaption',
-    'figure', 'font', 'footer', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header',
-    'hr', 'i', 'img', 'ins', 'kbd', 'li', 'main', 'map', 'mark', 'nav', 'ol',
-    'p', 'pre', 'q', 's', 'samp', 'section', 'small', 'span', 'strike', 'strong',
-    'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead',
-    'time', 'tr', 'tt', 'u', 'ul', 'var', 'wbr',
-  ],
-  allowedAttributes: {
-    a: ['href', 'name', 'title'],
-    img: ['src', 'srcset', 'alt', 'title', 'width', 'height', 'loading'],
-    '*': ['style', 'class', 'align', 'valign', 'bgcolor', 'color', 'colspan',
-          'rowspan', 'width', 'height', 'dir', 'lang', 'border', 'cellpadding',
-          'cellspacing'],
-  },
-  // `cid:` survives so inline images can be resolved to data: URIs below.
-  allowedSchemes: ['http', 'https', 'mailto', 'tel', 'cid'],
-  allowedSchemesByTag: { img: ['http', 'https', 'data', 'cid'] },
-  allowProtocolRelative: false,
-  // `position: fixed` inside a mail body can float over the app's chrome even
-  // from within a shadow root, because the shadow root is not a containing block.
-  allowedStyles: {
-    '*': {
-      color: [/.*/],
-      'background-color': [/.*/],
-      background: [/^(?!.*url\s*\()/i],
-      'text-align': [/.*/],
-      'text-decoration': [/.*/],
-      'font-size': [/.*/],
-      'font-family': [/.*/],
-      'font-weight': [/.*/],
-      'font-style': [/.*/],
-      'line-height': [/.*/],
-      margin: [/.*/], 'margin-top': [/.*/], 'margin-bottom': [/.*/],
-      'margin-left': [/.*/], 'margin-right': [/.*/],
-      padding: [/.*/], 'padding-top': [/.*/], 'padding-bottom': [/.*/],
-      'padding-left': [/.*/], 'padding-right': [/.*/],
-      border: [/.*/], 'border-top': [/.*/], 'border-bottom': [/.*/],
-      'border-left': [/.*/], 'border-right': [/.*/], 'border-radius': [/.*/],
-      'border-color': [/.*/], 'border-collapse': [/.*/],
-      width: [/.*/], 'max-width': [/.*/], height: [/.*/], 'min-height': [/.*/],
-      display: [/^(block|inline|inline-block|table|table-row|table-cell|none|flex)$/i],
-      'vertical-align': [/.*/],
-      'white-space': [/.*/],
-      'letter-spacing': [/.*/],
-      'list-style': [/.*/], 'list-style-type': [/.*/],
-    },
-  },
-  transformTags: {
-    // Every link leaves the app, in a new tab, without handing the destination a
-    // referrer or a window handle back to us.
-    a: (tagName, attribs) => ({
-      tagName,
-      attribs: { ...attribs, target: '_blank', rel: 'noopener noreferrer nofollow' },
-    }),
-    /* `data:` has to stay allowed for img — inlineCidImages produces exactly
-       that — but allowedSchemesByTag is scheme-level and cannot say which media
-       types are acceptable. So the narrowing happens here: an image is an image.
-       A browser will not execute `data:text/html` out of an `<img src>` anyway,
-       which is why this is tidiness rather than a hole; the point is that
-       SECURITY.md says "data: URIs except data:image/*" and now that is true. */
-    img: (tagName, attribs) => {
-      const src = attribs.src ?? '';
-      if (/^data:/i.test(src) && !/^data:image\//i.test(src)) {
-        const { src: _dropped, ...rest } = attribs;
-        return { tagName, attribs: rest };
-      }
-      return { tagName, attribs };
-    },
-  },
-  nonTextTags: ['script', 'style', 'textarea', 'option', 'noscript'],
-};
-
-/**
- * Move remote image sources to `data-src`.
- *
- * A remote image is a read receipt the sender did not ask permission for: it
- * reports the moment a message was opened, from which IP. The client restores
- * these on request, per the user's `remoteImages` preference.
- */
-function deferRemoteImages(html: string): { html: string; blocked: boolean } {
-  let blocked = false;
-  const out = html
-    .replace(/(<img\b[^>]*?)\ssrc=("|')(https?:\/\/[^"']*)\2/gi, (_m, head: string, q: string, url: string) => {
-      blocked = true;
-      return `${head} data-src=${q}${url}${q}`;
-    })
-    // srcset is the same leak with more URLs in it.
-    .replace(/(<img\b[^>]*?)\ssrcset=("|')[^"']*\2/gi, (_m, head: string) => {
-      blocked = true;
-      return head;
-    })
-    // Tracking pixels dressed as background images.
-    .replace(/background(-image)?\s*:\s*url\([^)]*\)/gi, () => {
-      blocked = true;
-      return '';
-    });
-  return { html: out, blocked };
-}
+/* ── Inline images ─────────────────────────────────────────────────────────── */
 
 /** Resolve `cid:` references against the message's own inline parts. */
 function inlineCidImages(html: string, parsed: ParsedMail): string {
@@ -171,9 +62,11 @@ function inlineCidImages(html: string, parsed: ParsedMail): string {
   }
   if (!byCid.size) return html;
 
+  let budget = INLINE_TOTAL_MAX;
   return html.replace(/src=("|')cid:([^"']+)\1/gi, (whole, q: string, cid: string) => {
     const found = byCid.get(cid.trim());
-    if (!found) return whole;
+    if (!found || found.data.length > budget) return whole;
+    budget -= found.data.length;
     return `src=${q}data:${found.mime};base64,${found.data.toString('base64')}${q}`;
   });
 }
@@ -393,11 +286,7 @@ export async function ensureBody(
   let blocked = false;
 
   if (rawHtml) {
-    const withInline = inlineCidImages(rawHtml, parsed);
-    const clean = sanitizeHtml(withInline, SANITISE);
-    const deferred = deferRemoteImages(clean);
-    html = deferred.html;
-    blocked = deferred.blocked;
+    ({ html, blocked } = sanitiseHtml(inlineCidImages(rawHtml, parsed)));
   }
 
   const text = parsed.text ?? null;

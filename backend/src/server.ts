@@ -7,7 +7,8 @@
  * transport can change without touching it.
  */
 
-import { existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import Fastify from 'fastify';
@@ -42,6 +43,20 @@ import { stopMailHook } from './sync/mail-hook.ts';
 import { startStudyLoop, stopStudyLoop } from './filter/study.ts';
 import { startSyncLoop, stopSyncLoop } from './sync/engine.ts';
 import { startIdle, stopIdle } from './sync/idle.ts';
+
+/**
+ * CSP sources for the inline scripts in the page this process serves.
+ *
+ * There is one, which paints the stored theme before the first frame. Naming it
+ * by hash rather than allowing `'unsafe-inline'` is what makes the policy worth
+ * sending: a script or `javascript:` link that got through the mail sanitiser
+ * does not run. Read from the built file, so an edit to it needs no change here.
+ */
+function inlineScriptHashes(indexHtml: string): string[] {
+  return [...indexHtml.matchAll(/<script(?![^>]*\ssrc=)[^>]*>([\s\S]*?)<\/script>/gi)].map(
+    (m) => `'sha256-${createHash('sha256').update(m[1]!).digest('base64')}'`,
+  );
+}
 
 export async function build() {
   const app = Fastify({
@@ -109,10 +124,8 @@ export async function build() {
             // author styling, and the theme is applied through inline custom
             // properties before first paint.
             styleSrc: ["'self'", "'unsafe-inline'"],
-            // The pre-paint theme script in index.html is inline. It is ours,
-            // it is three lines, and the alternative is a flash of the wrong
-            // theme on every load.
-            scriptSrc: ["'self'", "'unsafe-inline'"],
+            scriptSrc: ["'self'", ...inlineScriptHashes(readFileSync(join(webRoot, 'index.html'), 'utf8'))],
+            scriptSrcAttr: ["'none'"],
             // Remote images in mail are blocked by the app until the reader
             // asks for them; once asked, they come from anywhere.
             imgSrc: ["'self'", 'data:', 'https:'],

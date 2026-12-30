@@ -14,6 +14,7 @@ import { modelFor } from '../src/filter/model.ts';
 import { recapFor } from '../src/assist/recap.ts';
 import { withPreferenceDefaults } from '../src/contract/types.ts';
 import { createHook, hookForToken } from '../src/modules/hooks/service.ts';
+import { createToken } from '../src/modules/auth/tokens.ts';
 import { accountsForNotice } from '../src/sync/mail-hook.ts';
 const BASE = process.env.SMOKE_BASE ?? 'http://127.0.0.1:5284/api';
 let cookie = '',
@@ -879,6 +880,69 @@ try {
     assert.equal(overlapRefused, true);
     assert.equal(oldStillWorks, false);
     assert.equal(newWorks, true);
+  });
+
+  // What one user's credentials can reach of another's, and what an agent's can.
+  const [{ id: strangerId }] = await query(
+    `INSERT INTO users(email, password_hash) VALUES ($1, 'x') RETURNING id`,
+    [`stranger-${randomUUID()}@example.test`],
+  );
+  try {
+    const [{ id: strangerAccount }] = await query(
+      `INSERT INTO accounts(user_id,address,domain,label,imap_host,imap_port,smtp_host,smtp_port,username,secret_ciphertext,secret_nonce,secret_tag,status)
+      VALUES ($1,'stranger@example.test','example.test','Stranger','invalid',993,'invalid',587,'s','x','x','x','disabled') RETURNING id`,
+      [strangerId],
+    );
+    const draft = (await call('/drafts', { accountId, to: [{ name: null, address: 'a@example.test' }] })).body;
+    const patch = (body, headers = { cookie, 'x-csrf-token': csrf }) =>
+      fetch(`${BASE}/drafts/${draft.id}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      }).then((r) => r.status);
+    const foreignPatch = await patch({ accountId: strangerAccount });
+    const ownPatch = await patch({ accountId, subject: 'mine' });
+    const [afterPatch] = await query('SELECT account_id, subject FROM drafts WHERE id=$1', [draft.id]);
+    // As if an older version had stored it.
+    await query('UPDATE drafts SET account_id=$2 WHERE id=$1', [draft.id, strangerAccount]);
+    const foreignSend = (await call(`/drafts/${draft.id}/send`, {})).status;
+    check("a draft cannot be moved to, or sent from, another user's account", () => {
+      assert.equal(foreignPatch, 404);
+      assert.equal(ownPatch, 200);
+      assert.deepEqual(afterPatch, { account_id: accountId, subject: 'mine' });
+      assert.equal(foreignSend, 404);
+    });
+
+    const agent = await createToken({ userId, name: 'consistency', scopes: ['read', 'write'], expiresInDays: 1 });
+    const asAgent = (path, body) =>
+      fetch(`${BASE}${path}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${agent.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }).then((r) => r.status);
+    const flag = { type: 'flag', add: ['seen'], remove: [] };
+    const filed = await add(inbox, 9001);
+    const agentResults = [
+      await asAgent(`/drafts/${draft.id}/send`, {}),
+      await asAgent('/messages/actions', { ids: Array.from({ length: 201 }, () => randomUUID()), action: flag }),
+      await asAgent('/messages/actions', { ids: [filed.id], action: flag }),
+    ];
+    check('an agent token cannot send mail or act on more than 200 messages at once', () => {
+      assert.deepEqual(agentResults, [403, 400, 204]);
+    });
+  } finally {
+    await query('DELETE FROM users WHERE id=$1', [strangerId]);
+  }
+
+  const signIn = (headers) =>
+    fetch(`${BASE}/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ email, password: 'smoke-password-1234' }),
+    }).then((r) => r.headers.getSetCookie().every((c) => /; Secure/i.test(c)));
+  const secure = [await signIn({ origin: 'https://mail.example.test' }), await signIn({})];
+  check('a sign-in from an https page gets a Secure cookie; plain http does not', () => {
+    assert.deepEqual(secure, [true, false]);
   });
 
   console.log(

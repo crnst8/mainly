@@ -8,10 +8,13 @@ import nodemailer from 'nodemailer';
 
 import { config } from '../../config.ts';
 import { one, query } from '../../db/index.ts';
+import { isOneAddress, mailbox } from '../../lib/address.ts';
 import { open } from '../../lib/crypto.ts';
 import { badRequest, notFound, upstream } from '../../lib/errors.ts';
+import { guardedFetch } from '../../lib/guarded-fetch.ts';
 import { assertPublicHost } from '../../lib/net-guard.ts';
 import { ensureBody } from '../../sync/bodies.ts';
+import { dialTarget } from '../../sync/pool.ts';
 import { isOneClick, parseListUnsubscribe } from './parse.ts';
 import type {
   UnsubscribeAttempt,
@@ -22,6 +25,9 @@ import type {
 
 /** A stranger's server gets one shot and a short one. */
 const HTTP_TIMEOUT_MS = 10_000;
+/** Some lists put a signed token of a few hundred characters in either. */
+const MAILTO_SUBJECT_MAX = 1000;
+const MAILTO_BODY_MAX = 2000;
 
 /* ── Planning ───────────────────────────────────────────────────────────────*/
 
@@ -134,12 +140,9 @@ export async function planUnsubscribe(
  * The hostname is resolved and *every* answer is checked, not just the first —
  * a name with one public and one loopback record must not pass on a coin flip.
  *
- * Known limit, stated rather than hidden: this resolves, then `fetch` resolves
- * again, so a name that changes its answer in between could still slip through.
- * Closing that properly means dialling the checked IP with the original
- * hostname for TLS, which `undici` does not expose cleanly. The API binds to
- * loopback and this action is rare and audited, so the residual risk is
- * accepted here and written down rather than glossed over.
+ * This is the early refusal, with a message worth showing. The request itself is
+ * checked again as it connects, so a name that changes its answer in between
+ * gains nothing. See lib/guarded-fetch.ts.
  */
 export async function assertPublicHttpsUrl(raw: string): Promise<URL> {
   let url: URL;
@@ -176,6 +179,9 @@ interface SmtpRow {
  * `mailto:` may carry a subject and a body, and some lists require the exact
  * subject they published — so both are honoured when present, and the fallback
  * subject is the one every list processor recognises.
+ *
+ * The sender of the message wrote all of it, and it goes out under the user's
+ * own name. So: one recipient, and room for a list token but not for a letter.
  */
 async function sendMailto(userId: string, accountId: string, target: string): Promise<string> {
   let url: URL;
@@ -184,11 +190,19 @@ async function sendMailto(userId: string, accountId: string, target: string): Pr
   } catch {
     throw badRequest('That unsubscribe address is not a valid mailto: URL.');
   }
-  const to = decodeURIComponent(url.pathname).trim();
-  if (!to.includes('@')) throw badRequest('That mailto: link has no address.');
+  let to: string;
+  try {
+    to = decodeURIComponent(url.pathname).trim();
+  } catch {
+    throw badRequest('That mailto: link cannot be read.');
+  }
+  if (!isOneAddress(to)) throw badRequest('That mailto: link does not name exactly one address.');
 
   const subject = url.searchParams.get('subject') ?? 'unsubscribe';
   const text = url.searchParams.get('body') ?? 'unsubscribe';
+  if (subject.length > MAILTO_SUBJECT_MAX || text.length > MAILTO_BODY_MAX) {
+    throw badRequest('That mailto: link carries more text than an unsubscribe request needs.');
+  }
 
   const row = await one<SmtpRow>(
     `SELECT a.address, a.display_name, a.username,
@@ -200,9 +214,9 @@ async function sendMailto(userId: string, accountId: string, target: string): Pr
   );
   if (!row) throw notFound('Account');
 
-  const servername = row.smtp_host;
+  const { host, servername } = await dialTarget(row.smtp_host);
   const transport = nodemailer.createTransport({
-    host: config.imap.hostOverrides.get(servername) ?? servername,
+    host,
     port: row.smtp_port,
     secure: row.smtp_security === 'tls',
     requireTLS: row.smtp_security === 'starttls',
@@ -222,8 +236,8 @@ async function sendMailto(userId: string, accountId: string, target: string): Pr
 
   try {
     const sent = await transport.sendMail({
-      from: row.display_name ? `${row.display_name} <${row.address}>` : row.address,
-      to,
+      from: mailbox(row.display_name, row.address),
+      to: mailbox(null, to),
       subject,
       text,
     });
@@ -237,17 +251,16 @@ async function sendMailto(userId: string, accountId: string, target: string): Pr
 
 /** RFC 8058: POST `List-Unsubscribe=One-Click`, form-encoded, and nothing else. */
 async function postOneClick(url: URL): Promise<string> {
-  const signal = AbortSignal.timeout(HTTP_TIMEOUT_MS);
-  let res: Response;
+  let res;
   try {
-    res = await fetch(url, {
+    // A redirect is not followed: a 3xx here means the endpoint took the request.
+    res = await guardedFetch(url, {
       method: 'POST',
-      // Not followed. A redirect is a second destination this app never checked,
-      // and a 3xx here means the endpoint took the request anyway.
-      redirect: 'manual',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: 'List-Unsubscribe=One-Click',
-      signal,
+      timeoutMs: HTTP_TIMEOUT_MS,
+      maxBytes: 0,
+      label: 'That unsubscribe link',
     });
   } catch (err) {
     throw upstream(`The unsubscribe endpoint did not answer: ${(err as Error).message}`);

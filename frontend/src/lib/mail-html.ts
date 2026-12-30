@@ -12,13 +12,21 @@
  *     no event handlers, no javascript: URIs). That is the real defence.
  *  2. Callers isolate the result — a shadow root, or a separate document — so
  *     mail markup can never inherit or leak app styles.
- *  3. This second, cheap strip runs anyway. Defence in depth costs ~1ms.
+ *  3. This second strip runs anyway, on parsed nodes. It never edits markup as
+ *     text and never turns its result back into text: both steps give a crafted
+ *     message a second chance to be read as something else.
  */
 
-const BLOCKED_TAGS = /<\/?(script|iframe|object|embed|form|link|meta|base|style)\b[^>]*>/gi;
-const EVENT_ATTRS = /\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
-const JS_URI = /(href|src)\s*=\s*(?:"javascript:[^"]*"|'javascript:[^']*')/gi;
-const REMOTE_IMG = /<img([^>]*?)\ssrc=(["'])(https?:\/\/[^"']*)\2/gi;
+/** Removed with their contents. `form` is not here: its contents are the mail. */
+const BLOCKED_TAGS =
+  'script, iframe, frame, frameset, object, embed, applet, link, meta, base, style, template, ' +
+  'noscript, audio, video, source, track, portal';
+/** Attributes that run something, or fetch something without being asked. */
+const BLOCKED_ATTRS = /^(?:on.*|srcdoc|srcset|ping|background|poster|formaction|action)$/i;
+/** What a style value would need in order to load anything. A backslash can
+ *  spell any of the others. */
+const LOADING_STYLE = /\\|url\(|image\(|image-set\(|cross-fade\(|element\(|src\(/i;
+const LINK_SCHEMES = new Set(['http:', 'https:', 'mailto:', 'tel:']);
 
 const URL = /https?:\/\/[^\s<>"']+|www\.[^\s<>"']+/gi;
 const URL_TRAILING_PUNCTUATION = /[.,;:!?]+$/;
@@ -32,12 +40,42 @@ const LINKIFY_SKIP = new Set(['A', 'CODE', 'PRE', 'SCRIPT', 'STYLE', 'TEXTAREA']
  * opened — and a print job is not consent either, which is why the print path
  * passes the reader's own answer through rather than deciding for itself.
  */
-export function sanitiseBody(html: string): string {
-  return html
-    .replace(BLOCKED_TAGS, '')
-    .replace(EVENT_ATTRS, '')
-    .replace(JS_URI, '$1="#"')
-    .replace(REMOTE_IMG, '<img$1 data-src=$2$3$2');
+export function sanitiseBody(html: string): DocumentFragment {
+  // A parsed document is inert: no scripts, no handlers, no image requests.
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  for (const el of doc.body.querySelectorAll(BLOCKED_TAGS)) el.remove();
+  for (const el of doc.body.querySelectorAll('*')) {
+    // SVG and MathML have links and handlers of their own, and no place in mail.
+    if (el.namespaceURI !== 'http://www.w3.org/1999/xhtml') el.remove();
+    else if (el.tagName === 'FORM') el.replaceWith(...el.childNodes);
+    else cleanAttributes(el);
+  }
+  const out = doc.createDocumentFragment();
+  out.append(...doc.body.childNodes);
+  return out;
+}
+
+function cleanAttributes(el: Element): void {
+  for (const { name, value } of [...el.attributes]) {
+    if (BLOCKED_ATTRS.test(name)) el.removeAttribute(name);
+    else if (name === 'style' && LOADING_STYLE.test(value)) el.removeAttribute(name);
+    else if (name === 'href' && !safeLink(value)) el.setAttribute(name, '#');
+    else if (name === 'data-src' && !/^https?:\/\//i.test(value)) el.removeAttribute(name);
+  }
+  const src = el.getAttribute('src')?.trim();
+  if (src === undefined || /^(?:data:image\/|cid:)/i.test(src)) return;
+  el.removeAttribute('src');
+  if (el.tagName === 'IMG' && /^https?:\/\//i.test(src)) el.setAttribute('data-src', src);
+}
+
+function safeLink(href: string): boolean {
+  if (href.startsWith('#')) return true;
+  try {
+    // The browser's own parser, so ` java\nscript:` is judged as it would be run.
+    return LINK_SCHEMES.has(new window.URL(href).protocol);
+  } catch {
+    return false;
+  }
 }
 
 /** Restore the deferred remote images, once the reader has said yes. */

@@ -82,7 +82,7 @@ backend/    Fastify + pg + imapflow + nodemailer + mailparser + argon2
   src/modules/      auth · accounts · messages · unsubscribe · domains ·
                     onboarding · events · push · filter · assist · hooks · misc
   src/sync/         pool · engine · folders · envelopes · threading · threads ·
-                    bodies · body-index · replay · idle · folder-pass ·
+                    bodies · sanitise · body-index · replay · idle · folder-pass ·
                     mail-hook · account-queue · mailboxes · parse · arrivals ·
                     filing
   src/smtp/         outbound send
@@ -91,7 +91,7 @@ backend/    Fastify + pg + imapflow + nodemailer + mailparser + argon2
                     llm · model · decide · training · study
   src/assist/       model tasks beyond filtering: kinds · recap; and logos
   src/cli/          create-user · token · domain · hook · seed
-  migrations/       numbered, forward-only SQL (001…019)
+  migrations/       numbered, forward-only SQL (001…020)
   scripts/          smoke · query-check · index-check · check-contract ·
                     static-check · auth-check · consistency-check (+ fake-llm) ·
                     database-benchmark · filter-benchmark
@@ -118,7 +118,8 @@ Ignore `frontend/backend/` — empty directories left by `tsc -b`, not source.
 | App state | `frontend/src/lib/store.ts` (large; the hub) |
 | API adapters | `frontend/src/lib/api.ts` (`MailApi`) · `http-api.ts` · `mock/mock-api.ts` |
 | Design tokens | `frontend/src/styles/tokens.css` |
-| Mail sanitising (reader + printer) | `frontend/src/lib/mail-html.ts` |
+| Mail sanitising on ingest (the real defence; hostile-mail tests beside it) | `backend/src/sync/sanitise.ts` |
+| Mail sanitising, second pass (reader + printer) | `frontend/src/lib/mail-html.ts` |
 | Sender colours → dark screen / paper | `frontend/src/lib/relight.ts` · `print.ts` |
 | Touch shell (below 720px) | `frontend/src/features/mobile/` |
 | Server composition root | `backend/src/server.ts` |
@@ -126,7 +127,8 @@ Ignore `frontend/backend/` — empty directories left by `tsc -b`, not source.
 | Sync loop | `backend/src/sync/engine.ts` |
 | Threading | `backend/src/sync/threading.ts` |
 | Credential encryption | `backend/src/lib/crypto.ts` |
-| Request-forgery guard | `backend/src/lib/net-guard.ts` · `ip.ts` |
+| Request-forgery guard | `backend/src/lib/net-guard.ts` · `ip.ts`; HTTP goes through `lib/guarded-fetch.ts`, IMAP/SMTP through `dialTarget` in `sync/pool.ts` |
+| Addresses into and out of headers | `backend/src/lib/address.ts` |
 | Domain control (optional) | `backend/src/modules/domains/` + `scripts/mainly-provision` |
 | MCP tools | `mcp/src/index.ts` |
 | Spam filing + new-mail hook | `backend/src/sync/arrivals.ts` (fed by `envelopes.ts` arrivals) |
@@ -256,18 +258,27 @@ demo are built by `scripts/build-site.sh` and deployed by `deploy-site.sh`.
   decrypted only inside the sync worker, never logged, never returned by any
   endpoint. `secret_key_version` exists for rotation.
 - App auth: own users table, argon2id, httpOnly + SameSite session cookie,
-  `Secure` when `APP_ORIGIN` is https. **No token in `localStorage`** — this app
+  `Secure` when signed in over https. **No token in `localStorage`** — this app
   renders untrusted HTML.
 - HTML is sanitised **server-side on ingest**, before storage; the client then
-  renders into a shadow root. Remote images are rewritten to `data-src`.
+  renders into a shadow root. Remote images are rewritten to `data-src`. Never
+  edit sanitised markup as a string, on either side: that was a stored XSS.
+- Text from mail reaches regular expressions on the thread that serves the API.
+  Patterns must be linear; `parse.test.ts` times hostile shapes. Add yours.
+- `script-src` has no `'unsafe-inline'`. Inline scripts in `index.html` are
+  allowed by a hash computed at boot; inline handlers never run.
+- Recipients and senders go to nodemailer as `{ name, address }` from
+  `lib/address.ts`, never as a `Name <address>` string.
 - CSRF double-submit token on every non-GET. CORS locked to `APP_ORIGIN`, never
   wildcard. Login and verify are rate limited.
 - Outbound connections on user-supplied hosts refuse private ranges unless
   `ALLOW_PRIVATE_IMAP_HOSTS` is on — that endpoint is the request-forgery
-  surface.
+  surface. Never call `fetch` on a host a user or a message chose: use
+  `guardedFetch`, which connects to the address it checked.
+- STARTTLS is required when chosen (`doSTARTTLS`), never opportunistic.
 - Agent tokens are scoped (`read`, `write`, `unsubscribe`) and mintable only
   from a shell on the host. Adding an account, changing a mailbox password and
-  deleting an account are closed to tokens at every scope.
+  deleting an account are closed to tokens at every scope, as is sending mail.
 - Domain control is off unless connected, and the allowlist that decides lives
   on the mail server in a file this app cannot write.
 - Push endpoints are an outbound-request surface: accepted and contacted only

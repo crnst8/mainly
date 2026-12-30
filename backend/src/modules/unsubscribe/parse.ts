@@ -22,8 +22,11 @@ export function parseListUnsubscribe(
 
   // Prefer the bracketed form; fall back to splitting on commas for senders who
   // omitted the brackets entirely.
-  const bracketed = [...raw.matchAll(/<([^>]+)>/g)].map((m) => m[1]!.trim());
-  const candidates = bracketed.length ? bracketed : raw.split(',').map((s) => s.trim());
+  // Capped, and `<` excluded inside the brackets, so a hostile header of nothing
+  // but `<` is not rescanned from each one.
+  const text = raw.slice(0, 16_384);
+  const bracketed = [...text.matchAll(/<([^<>]+)>/g)].map((m) => m[1]!.trim());
+  const candidates = (bracketed.length ? bracketed : text.split(',').map((s) => s.trim())).slice(0, 20);
 
   for (const candidate of candidates) {
     if (!candidate) continue;

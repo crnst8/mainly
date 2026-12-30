@@ -55,6 +55,7 @@ test('refuses the rest of the v6 ranges, and what they wrap', () => {
   for (const ip of [
     '::', 'fc00::1', 'fd12:3456::1', 'fe80::1', 'febf::1', 'ff02::1', '100::1',
     '2001:db8::1',
+    'fec0::1', '2001:0:7f00:1::1', '64:ff9b:1::808:808',
     // v4-mapped and NAT64 are judged on the address they carry.
     '::ffff:10.0.0.1', '::ffff:192.168.1.1', '64:ff9b::7f00:1', '64:ff9b::127.0.0.1',
     // 6to4 carries its v4 in the two groups after the prefix.

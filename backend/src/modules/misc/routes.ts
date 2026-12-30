@@ -5,6 +5,7 @@ import { one, query } from '../../db/index.ts';
 import { badRequest, notFound } from '../../lib/errors.ts';
 import { withPreferenceDefaults } from '../../contract/types.ts';
 import type { Draft, Folder, Preferences, SavedView, SyncState } from '../../contract/types.ts';
+import { stillAuthenticated } from '../auth/index.ts';
 import { subscribe } from '../events/bus.ts';
 import { syncNow } from '../../sync/engine.ts';
 import { sendDraft, toDraft, type DraftRow } from '../../smtp/send.ts';
@@ -230,7 +231,17 @@ export async function eventRoutes(app: FastifyInstance): Promise<void> {
 
     const unsubscribe = subscribe(req.userId, send);
     // Comment frames keep intermediaries from closing an idle connection.
-    const heartbeat = setInterval(() => reply.raw.write(': ping\n\n'), 25_000);
+    // Each one also asks whether the credential is still good. The stream was
+    // authorised when it opened, and signing out has to end it.
+    const heartbeat = setInterval(() => {
+      reply.raw.write(': ping\n\n');
+      stillAuthenticated(req)
+        .then((ok) => {
+          if (!ok) reply.raw.end();
+        })
+        // A database hiccup is not a sign-out. The next beat asks again.
+        .catch(() => {});
+    }, 25_000);
 
     req.raw.on('close', () => {
       clearInterval(heartbeat);
@@ -298,7 +309,13 @@ export async function draftRoutes(app: FastifyInstance): Promise<void> {
 
     // Explicit allow-list, as everywhere else a client hands us a patch: a
     // generic loop here would let a caller move a draft to another user.
-    if (d.accountId !== undefined) sets.push(`account_id = ${bind(d.accountId)}::uuid`);
+    // The account has to be theirs as well: sending uses its stored password.
+    let owned = '';
+    if (d.accountId !== undefined) {
+      const account = bind(d.accountId);
+      sets.push(`account_id = ${account}::uuid`);
+      owned = `AND EXISTS (SELECT 1 FROM accounts WHERE id = ${account}::uuid AND user_id = $1)`;
+    }
     if (d.to !== undefined) sets.push(`to_addrs = ${bind(JSON.stringify(d.to))}`);
     if (d.cc !== undefined) sets.push(`cc_addrs = ${bind(JSON.stringify(d.cc))}`);
     if (d.bcc !== undefined) sets.push(`bcc_addrs = ${bind(JSON.stringify(d.bcc))}`);
@@ -311,7 +328,7 @@ export async function draftRoutes(app: FastifyInstance): Promise<void> {
 
     const row = await one<DraftRow>(
       `UPDATE drafts SET ${sets.join(', ')}
-        WHERE user_id = $1 AND id = $2
+        WHERE user_id = $1 AND id = $2 ${owned}
         RETURNING ${DRAFT_COLUMNS}`,
       values,
     );
@@ -328,7 +345,9 @@ export async function draftRoutes(app: FastifyInstance): Promise<void> {
     return reply.code(204).send();
   });
 
-  app.post<{ Params: { id: string } }>('/drafts/:id/send', async (req) => {
+  // Closed to tokens. An agent reads mail written by strangers, and one that can
+  // also send can be talked into mailing out what it has read.
+  app.post<{ Params: { id: string } }>('/drafts/:id/send', { config: { sessionOnly: true } }, async (req) => {
     const { messageId, accountIds } = await sendDraft(req.userId, req.params.id);
     // The Sent copy is now on the server but not in the index until the next
     // pass. Nudging sync means it shows up in Sent within seconds rather than

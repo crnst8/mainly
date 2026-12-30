@@ -59,6 +59,7 @@ export function printMessage(
   const finish = (win: Window, doc: Document) => {
     const body = doc.querySelector<HTMLElement>('.mail');
     if (body) {
+      if (message.bodyHtml !== null) body.append(sanitiseBody(message.bodyHtml));
       if (options.loadRemote) loadDeferredImages(body);
       else dropDeferredImages(body);
       linkifyInDom(body);
@@ -210,9 +211,10 @@ function printDocument(message: Message, colors: PrintColors): string {
   if (message.cc.length) rows.push(['Cc', addrs(message.cc)]);
   rows.push(['Date', printedDate(message.date)]);
 
+  // An HTML body is appended as nodes once the document exists. See mail-html.
   const body =
     message.bodyHtml !== null
-      ? sanitiseBody(message.bodyHtml)
+      ? ''
       : `<pre class="plain">${escapeHtml(message.bodyText ?? '')}</pre>`;
 
   return `<!doctype html>

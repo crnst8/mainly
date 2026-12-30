@@ -26,7 +26,7 @@
 import { resolveTxt } from 'node:dns/promises';
 import { one, query } from '../db/index.ts';
 import { organisation } from '../filter/features.ts';
-import { assertPublicHost } from '../lib/net-guard.ts';
+import { guardedFetch, ResponseTooLarge } from '../lib/guarded-fetch.ts';
 
 const IMAGE_MAX = 256 * 1024;
 const PAGE_MAX = 512 * 1024;
@@ -172,7 +172,7 @@ async function bimi(domain: string): Promise<Logo | null> {
  *  apple-touch-icon (180px, opaque), then icons by declared size. */
 export function iconLinks(html: string, base: string): string[] {
   const found: { url: string; score: number }[] = [];
-  for (const tag of html.slice(0, PAGE_MAX).match(/<link\b[^>]*>/gi) ?? []) {
+  for (const tag of html.slice(0, PAGE_MAX).match(/<link\b[^<>]*>/gi) ?? []) {
     const rel = /\brel\s*=\s*["']?([^"'>]+)/i.exec(tag)?.[1]?.toLowerCase() ?? '';
     const href = /\bhref\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1] ?? /\bhref\s*=\s*([^\s>]+)/i.exec(tag)?.[1];
     if (!href || !/\b(icon|apple-touch-icon)\b/.test(rel) || /mask-icon/.test(rel)) continue;
@@ -209,52 +209,34 @@ async function siteIcon(domain: string): Promise<Logo | null> {
 /* ── Fetching ───────────────────────────────────────────────────────────── */
 
 /** GET a public HTTPS URL, following up to three redirects by hand so each
- *  hop is checked, and reading at most `max` bytes. Null on any failure. */
+ *  hop is checked, and reading at most `max` bytes. Null when there is no
+ *  usable answer; throws when the host cannot be reached. */
 async function fetchBounded(
   start: string,
   max: number,
 ): Promise<{ url: string; contentType: string; body: Buffer } | null> {
   let url = start;
   for (let hop = 0; hop < 4; hop++) {
-    const parsed = new URL(url);
-    if (parsed.protocol !== 'https:') return null;
-    await assertPublicHost(parsed.hostname, 'A sender logo');
-    const res = await fetch(url, {
-      redirect: 'manual',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+    if (new URL(url).protocol !== 'https:') return null;
+    const res = await guardedFetch(url, {
+      timeoutMs: TIMEOUT_MS,
+      maxBytes: max,
+      label: 'A sender logo',
       headers: { accept: 'image/*,text/html;q=0.8', 'user-agent': `mainly/${process.env.APP_VERSION || 'dev'} (logo)` },
+    }).catch((err: Error) => {
+      if (err instanceof ResponseTooLarge) return null;
+      throw err;
     });
+    if (!res) return null;
     if (res.status >= 300 && res.status < 400) {
-      const next = res.headers.get('location');
-      await res.body?.cancel();
+      const next = res.headers.location;
       if (!next) return null;
       url = new URL(next, url).toString();
       continue;
     }
-    if (!res.ok || !res.body) {
-      await res.body?.cancel();
-      return null;
-    }
-    const declared = Number(res.headers.get('content-length') ?? 0);
-    if (declared > max) {
-      await res.body.cancel();
-      return null;
-    }
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > max) {
-        await reader.cancel();
-        return null;
-      }
-      chunks.push(value);
-    }
-    const contentType = (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
-    return { url, contentType, body: Buffer.concat(chunks) };
+    if (!res.ok) return null;
+    const contentType = (res.headers['content-type'] ?? '').split(';')[0]!.trim().toLowerCase();
+    return { url, contentType, body: res.body };
   }
   return null;
 }

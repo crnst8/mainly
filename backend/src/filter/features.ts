@@ -90,7 +90,7 @@ export function featuresOf(m: FilterInput): string[] {
   // Promotional tells: prices, percentages, shouting, emoji. Each is weak on
   // its own; the classifier learns how much each one is worth for this user.
   const text = `${m.subject} ${m.preview}`;
-  if (/[$€£¥]\s?\d|\d+\s?%|\bfree\b/i.test(text)) out.add('money');
+  if (/[$€£¥]\s?\d|\d\s?%|\bfree\b/i.test(text)) out.add('money');
   if (/\p{Extended_Pictographic}/u.test(m.subject)) out.add('emoji');
   if (/\b[A-Z]{4,}\b.*\b[A-Z]{4,}\b/.test(m.subject)) out.add('caps');
 

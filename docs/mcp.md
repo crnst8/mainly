@@ -36,6 +36,10 @@ through the API.
 | `unsubscribe` | Act on `List-Unsubscribe`. Deliberately separate from `write`. |
 | `provision` | Create and remove addresses on a connected mail server. Deliberately separate from `write`: filing mail and minting an address are not the same authority. An address created this way is not added as an account here — that is closed to tokens, see below. Does nothing unless a domain has been connected — see [domain control](domain-control.md). |
 
+**Sending mail is closed to tokens at any scope.** An agent reads messages
+written by strangers, and one that could also send could be talked into mailing
+out what it has read.
+
 **Adding an account, changing a mailbox password, deleting an account, and
 connecting a domain are closed to tokens at any scope.** Those handle
 credentials, so a person has to be present — and in the last case, a credential
@@ -180,7 +184,7 @@ Which is also the risk. So:
 
 - all of them accept `dryRun: true`, which reports what would change and changes
   nothing
-- a single call is capped at **200 messages**
+- a single call is capped at **200 messages**, by the API as well as the tools
 - `mail_delete --permanent` and `mail_unsubscribe` additionally require
   `confirm: true`
 - both declare themselves destructive in their annotations, so a client can

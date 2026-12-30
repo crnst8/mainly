@@ -25,9 +25,10 @@ import nodemailer from 'nodemailer';
 import { one, query } from '../db/index.ts';
 import { config } from '../config.ts';
 import { badRequest, notFound, upstream } from '../lib/errors.ts';
+import { mailbox, mailboxes } from '../lib/address.ts';
 import { open } from '../lib/crypto.ts';
 import type { Addr, Draft } from '../contract/types.ts';
-import { connect, assertHostAllowed, type AccountCredentials } from '../sync/pool.ts';
+import { connect, dialTarget, type AccountCredentials } from '../sync/pool.ts';
 
 interface SendableRow {
   id: string;
@@ -65,7 +66,7 @@ const SENDABLE_SQL = `
          a.imap_host, a.imap_port, a.imap_security,
          a.secret_ciphertext, a.secret_nonce, a.secret_tag, a.secret_key_version
     FROM drafts d
-    JOIN accounts a ON a.id = d.account_id
+    JOIN accounts a ON a.id = d.account_id AND a.user_id = d.user_id
    WHERE d.user_id = $1 AND d.id = $2
 `;
 
@@ -82,9 +83,6 @@ const credentialsOf = (r: SendableRow): AccountCredentials => ({
   secretKeyVersion: r.secret_key_version,
 });
 
-const asRecipients = (list: Addr[]): string[] =>
-  list.filter((a) => a.address).map((a) => (a.name ? `${a.name} <${a.address}>` : a.address));
-
 export interface SendResult {
   messageId: string;
   /** Accounts whose IMAP state the send changed: the sender's (Sent copy) and,
@@ -96,14 +94,14 @@ export async function sendDraft(userId: string, draftId: string): Promise<SendRe
   const row = await one<SendableRow>(SENDABLE_SQL, [userId, draftId]);
   if (!row) throw notFound('Draft');
 
-  const to = asRecipients(row.to_addrs ?? []);
-  const cc = asRecipients(row.cc_addrs ?? []);
-  const bcc = asRecipients(row.bcc_addrs ?? []);
+  const to = mailboxes(row.to_addrs ?? []);
+  const cc = mailboxes(row.cc_addrs ?? []);
+  const bcc = mailboxes(row.bcc_addrs ?? []);
   if (!to.length && !cc.length && !bcc.length) {
     throw badRequest('This message has no recipients.');
   }
 
-  await assertHostAllowed(row.smtp_host);
+  const { host, servername } = await dialTarget(row.smtp_host);
 
   // The reply headers come off the message being answered, not off the draft:
   // In-Reply-To and References are what make the recipient's client thread the
@@ -126,8 +124,6 @@ export async function sendDraft(userId: string, draftId: string): Promise<SendRe
   const signature = row.signature?.trim();
   const text = signature ? `${row.body_text}\n\n-- \n${signature}` : row.body_text;
 
-  const servername = row.smtp_host;
-  const host = config.imap.hostOverrides.get(servername) ?? servername;
   const password = open({
     ciphertext: row.secret_ciphertext,
     nonce: row.secret_nonce,
@@ -148,7 +144,7 @@ export async function sendDraft(userId: string, draftId: string): Promise<SendRe
   const message = {
     // The envelope sender is the account, always. A From the SMTP server is not
     // authorised to send for fails SPF and DKIM at the far end.
-    from: row.display_name ? `${row.display_name} <${row.address}>` : row.address,
+    from: mailbox(row.display_name, row.address),
     to,
     cc,
     bcc,

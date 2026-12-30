@@ -239,7 +239,10 @@ export async function accountRoutes(app: FastifyInstance): Promise<void> {
 
   /* ── Onboarding ─────────────────────────────────────────────────────────── */
 
-  app.get<{ Querystring: { address: string } }>('/onboarding/autoconfig', async (req) => {
+  app.get<{ Querystring: { address: string } }>('/onboarding/autoconfig', {
+    // Makes outbound requests to a domain the caller names, for the wizard only.
+    config: { rateLimit: { max: 120, timeWindow: '1 hour' }, sessionOnly: true },
+  }, async (req) => {
     const address = req.query.address?.trim();
     if (!address?.includes('@')) throw badRequest('A full email address is required');
     return discover(address, req.userId);
@@ -255,7 +258,10 @@ export async function accountRoutes(app: FastifyInstance): Promise<void> {
 
   app.post<{
     Body: VerifyInput & { displayName: string; label: string; priority: Priority };
-  }>('/accounts', { config: { sessionOnly: true } }, async (req, reply) => {
+  }>('/accounts', {
+    // Verifies first, so it reaches out exactly as /onboarding/verify does.
+    config: { rateLimit: { max: 40, timeWindow: '1 hour' }, sessionOnly: true },
+  }, async (req, reply) => {
     const b = req.body;
 
     // Verify before storing. An account that cannot connect is worse than no

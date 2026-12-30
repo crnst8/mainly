@@ -50,13 +50,18 @@ declare module 'fastify' {
  * plain http on its LAN address at the same time. `Secure` is required for the
  * first and fatal to the second — browsers discard a Secure cookie that arrives
  * over plain HTTP, so the sign-in appears to work and the next request is
- * anonymous. `req.protocol` reads X-Forwarded-Proto (the server sets
- * trustProxy), which is what a TLS-terminating proxy in front of this sends.
+ * anonymous. `req.protocol` reads X-Forwarded-Proto, but only when TRUST_PROXY
+ * is set, and an install behind TLS without it would hand out a cookie that
+ * also travels over plain HTTP. The browser's own Origin header settles that
+ * case: it names the scheme the page was opened with.
  */
+const overTls = (req: FastifyRequest): boolean =>
+  req.protocol === 'https' || req.headers.origin?.startsWith('https://') === true;
+
 const cookieOptions = (req: FastifyRequest) => ({
   httpOnly: true,
   sameSite: 'strict' as const,
-  secure: req.protocol === 'https',
+  secure: overTls(req),
   path: '/',
   maxAge: SESSION_TTL_MS / 1000,
 });
@@ -65,6 +70,9 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Body: { email: string; password: string } }>(
     '/auth/login',
     {
+      // The server-wide limit is sized for attachments. This route is open to
+      // anyone and reads two short strings.
+      bodyLimit: 16 * 1024,
       config: {
         rateLimit: {
           max: 5,
@@ -89,7 +97,9 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     },
     async (req, reply) => {
       const { email, password } = req.body ?? {};
-      if (!email || !password) throw badRequest('Email and password are required');
+      if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
+        throw badRequest('Email and password are required');
+      }
 
       const user = await one<{ id: string; password_hash: string }>(
         'SELECT id, password_hash FROM users WHERE email = $1',
@@ -262,6 +272,21 @@ export async function requireAuth(req: FastifyRequest, reply: FastifyReply): Pro
   // login response, can pick it up from any read. Stable, so concurrent
   // requests never disagree about which token is current.
   reply.header('x-csrf-token', session.csrf_token);
+}
+
+/**
+ * Is the credential this request arrived with still good?
+ *
+ * For a response that outlives its request — the event stream. Everything else
+ * is authorised by `requireAuth` each time.
+ */
+export async function stillAuthenticated(req: FastifyRequest): Promise<boolean> {
+  if (req.actor.kind === 'token') {
+    return !!(await resolveToken(req.headers.authorization?.slice('Bearer '.length).trim() ?? ''));
+  }
+  return !!(await one('SELECT 1 FROM sessions WHERE id = $1 AND expires_at > now()', [
+    sessionDigest(req.cookies[SESSION_COOKIE] ?? ''),
+  ]));
 }
 
 /** The agent path. Separate function so the two credentials never share a

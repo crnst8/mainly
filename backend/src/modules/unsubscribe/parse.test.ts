@@ -74,3 +74,11 @@ test('ordinary public addresses are allowed through', () => {
     assert.equal(isPrivateAddress(ip), false, ip);
   }
 });
+
+test('a hostile header is read in linear time', () => {
+  const started = performance.now();
+  for (const raw of ['<'.repeat(1_000_000), ','.repeat(1_000_000), '<https://x.test/>'.repeat(50_000)]) {
+    assert.ok(parseListUnsubscribe(raw).length <= 20);
+  }
+  assert.ok(performance.now() - started < 500);
+});

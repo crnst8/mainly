@@ -30,7 +30,9 @@ created from the host. Every query is scoped by user id, but the design goal is
    reaching a mail server over a LAN or a VPN legitimately need to do. The
    refusal resolves the name first and compares addresses as bytes, so
    `localtest.me`, `2130706433` and `::ffff:7f00:1` are refused for the same
-   reason `127.0.0.1` is — see `backend/src/lib/ip.ts`.
+   reason `127.0.0.1` is — see `backend/src/lib/ip.ts`. The connection then goes
+   to the address that was checked, not to a second lookup of the name, so a
+   name that changes its answer in between gains nothing.
 3. **`TRUST_PROXY` defaults to unset, meaning nothing.** `X-Forwarded-For` is a
    header anyone can send, so the client address is only as trustworthy as
    whatever is allowed to assert it — and the rate limits are keyed on it. Set
@@ -49,10 +51,11 @@ them, and logs redact cookies, authorization headers and anything named
 be rotated with a dual-read pass.
 
 **Application sessions** are argon2id-hashed passwords and an httpOnly,
-SameSite cookie, marked `Secure` when `APP_ORIGIN` is an `https://` URL. The
+SameSite cookie, marked `Secure` when you sign in over https. The
 session id is stored as its sha256, never as the cookie value, so a database
 dump records that sessions existed rather than handing over usable ones — the
-rule `api_tokens` has always followed. Expired rows are swept hourly. A
+rule `api_tokens` has always followed. Expired rows are swept hourly, and an
+open event stream ends within half a minute of its session or token. A
 plaintext install on a private network cannot use `Secure` — browsers discard
 such a cookie — which is the cost of running one without TLS: anything on that
 network path can read the session. There is deliberately no JWT in `localStorage`: this
@@ -63,8 +66,19 @@ XSS steals.
 explicit allow-list — no `<script>`, `<style>`, `<object>` or `<form>`, no `on*`
 handlers, no `javascript:` or `data:` URIs except `data:image/*`, and every link
 forced to `rel="noopener noreferrer nofollow"`. Remote image URLs are rewritten
-to `data-src` so nothing loads until the reader asks. The client renders into a
-shadow root on top of that.
+to `data-src`, and style values that could load anything are dropped, so nothing
+loads until the reader asks. Sanitised markup is never edited as text afterwards.
+The client checks the parsed nodes again and renders them into a shadow root.
+Behind both, the page's Content-Security-Policy allows scripts only from this
+origin and the one inline script it names by hash. That header comes from the
+app when it serves its own UI, as the published image does; if you host the
+frontend elsewhere, set one there.
+
+**Connections to mail servers** set to STARTTLS fail if the server does not
+offer it. The password is never sent first and checked later.
+
+**Outgoing mail** passes names and addresses to the mail library separately, so
+a display name in a message you reply to cannot add a recipient.
 
 **CSRF** uses a double-submit token, rotated per response, required on every
 non-GET request. **CORS** is locked to `APP_ORIGIN` — never a wildcard, because
@@ -80,13 +94,16 @@ honestly.
 **Agent tokens** are scoped (`read`, `write`, `unsubscribe`) and mintable only
 from a shell on the host — a credential granting API access must not be
 mintable through the API. Adding an account, changing a mailbox password and
-deleting an account are closed to tokens at every scope. Bulk operations are
-capped at 200 messages per call and support `dryRun`.
+deleting an account are closed to tokens at every scope, and so is sending mail:
+an agent reads messages written by strangers, and one that could also send could
+be talked into forwarding them. Bulk operations are capped at 200 messages per
+call by the API itself, and the MCP tools support `dryRun`.
 
 **Unsubscribe** POSTs to an HTTPS target only when the sender marked it
 one-click (RFC 8058). Anything else comes back as a link for you to open.
-Targets resolving to private or loopback addresses are refused. Every attempt is
-recorded.
+Targets resolving to private or loopback addresses are refused. A `mailto:`
+target must name exactly one address, with a short subject and body. Every
+attempt is recorded.
 
 ## Dependencies
 

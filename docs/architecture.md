@@ -175,7 +175,7 @@ and never returned by any endpoint. A `secret_key_version` column exists so the
 key can be rotated with a dual-read pass.
 
 **App auth.** The app's own users table, argon2id, an httpOnly + SameSite
-session cookie, `Secure` when `APP_ORIGIN` is `https://`. No JWT in `localStorage` — this app renders untrusted
+session cookie, `Secure` when signed in over https. No JWT in `localStorage` — this app renders untrusted
 HTML, and a token reachable from JavaScript is a token an XSS steals.
 
 **HTML sanitisation** happens on ingest, server-side, before anything is stored:
@@ -183,12 +183,17 @@ an allow-list of tags and attributes, no `<script>`, `<style>`, `<object>` or
 `<form>`, no `on*` handlers, no `javascript:` or `data:` URIs except
 `data:image/*`, and every link forced to `rel="noopener noreferrer nofollow"`.
 Remote image URLs are rewritten to `data-src` so the client decides whether to
-load them. The client renders into a shadow root on top of that.
+load them. All of it happens inside the sanitiser's own pass
+(`sync/sanitise.ts`); its output is never edited as text. The client checks the
+parsed nodes again and renders them into a shadow root, behind a
+Content-Security-Policy that names the page's one inline script by hash.
 
-**Rate limits.** Login is capped per IP. The verify endpoint is capped per user
+**Rate limits.** Login is capped per account. The verify endpoint is capped per user
 because it makes outbound connections on user-supplied input — it is the
 request-forgery surface, which is why private ranges are refused unless
-`ALLOW_PRIVATE_IMAP_HOSTS` is explicitly on.
+`ALLOW_PRIVATE_IMAP_HOSTS` is explicitly on. Every such connection dials the
+address that was checked: `dialTarget` in `sync/pool.ts` for IMAP and SMTP,
+`lib/guarded-fetch.ts` for HTTP.
 
 **CSRF.** Double-submit token, rotated per response, required on every non-GET.
 

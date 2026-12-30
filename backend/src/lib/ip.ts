@@ -102,6 +102,8 @@ function privateV6(b: number[]): boolean {
   if ((b[0]! & 0xfe) === 0xfc) return true;
   // fe80::/10 link-local.
   if (b[0] === 0xfe && (b[1]! & 0xc0) === 0x80) return true;
+  // fec0::/10 — the site-local range fc00::/7 replaced; some networks still use it.
+  if (b[0] === 0xfe && (b[1]! & 0xc0) === 0xc0) return true;
   // ff00::/8 multicast.
   if (b[0] === 0xff) return true;
   // 100::/64 discard-only.
@@ -116,8 +118,12 @@ function privateV6(b: number[]): boolean {
   if (zeroes(b, 0, 10) && ((b[10] === 0xff && b[11] === 0xff) || zeroes(b, 10, 12))) {
     return embedded(12);
   }
-  // 64:ff9b::/96 and 64:ff9b:1::/48 — NAT64.
+  // 64:ff9b:1::/48 — NAT64 inside one network, so never a public destination.
+  if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b && b[5] === 1) return true;
+  // 64:ff9b::/96 — NAT64.
   if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b) return embedded(12);
+  // 2001::/32 — Teredo, which tunnels to a v4 address of the sender's choosing.
+  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0 && b[3] === 0) return true;
   // 2002::/16 — 6to4, which carries its v4 address in the next four bytes.
   if (b[0] === 0x20 && b[1] === 0x02) return embedded(2);
 

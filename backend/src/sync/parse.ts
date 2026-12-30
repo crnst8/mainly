@@ -43,7 +43,7 @@ export function firstAddr(list: EnvelopeAddress[] | undefined): Addr {
  * Anchored and applied repeatedly rather than globally: "Re: Fwd: Re: Invoice"
  * has to lose three prefixes, but "Notes on Re: something" must keep its text.
  */
-const PREFIX = /^\s*(?:re|aw|antw|fwd?|wg|tr|rv|sv|vs|encaminhado)\s*(?:\[\d+\])?\s*:\s*/i;
+const PREFIX = /^\s*(?:re|aw|antw|fwd?|wg|tr|rv|sv|vs|encaminhado)\s*(?:\[\d+\]\s*)?:\s*/i;
 
 export function normaliseSubject(subject: string): string {
   let s = subject ?? '';
@@ -75,6 +75,8 @@ export function parseReferences(raw: string | null | undefined): string[] {
   for (const m of raw.matchAll(/<([^<>]+)>/g)) {
     const id = m[1]!.trim();
     if (id && !out.includes(id)) out.push(id);
+    // Real threads are far shorter, and the check above is quadratic.
+    if (out.length === 1000) break;
   }
   return out;
 }
@@ -258,10 +260,23 @@ const ENTITIES: Record<string, string> = {
   '#39': "'",
 };
 
-const HTML_ELEMENT =
-  /<\s*\/?\s*(?:!doctype|html|head|body|title|meta|link|style|script|table|tbody|thead|tfoot|tr|td|th|div|span|p|br|ul|ol|li|h[1-6]|blockquote|section|article|header|footer|main|a|img|strong|em|b|i)\b[^>]*>/i;
-const HTML_ELEMENT_START =
-  /<\s*\/?\s*(?:!doctype|html|head|body|title|meta|link|style|script|table|tbody|thead|tfoot|tr|td|th|div|span|p|br|ul|ol|li|h[1-6]|blockquote|section|article|header|footer|main|a|img|strong|em|b|i)(?:\s|\/?>|$)/i;
+/*
+ * Every pattern from here to `toPreview` runs on a stranger's text, on the
+ * thread that also serves the API. None may rescan from each `<` or each line
+ * to the end of the input: a 40 KB body of `<` and spaces once held the process
+ * for half a minute. Where a regular expression cannot promise that, the code
+ * walks with `indexOf`. parse.test.ts times the known bad shapes.
+ */
+const ELEMENT_NAMES =
+  '!doctype|html|head|body|title|meta|link|style|script|table|tbody|thead|tfoot|tr|td|th|div|span|p|br|ul|ol|li|h[1-6]|blockquote|section|article|header|footer|main|a|img|strong|em|b|i';
+const HTML_ELEMENT = new RegExp(`<\\s*(?:/\\s*)?(?:${ELEMENT_NAMES})\\b`, 'i');
+const HTML_ELEMENT_START = new RegExp(`<\\s*(?:/\\s*)?(?:${ELEMENT_NAMES})(?:\\s|/?>|$)`, 'i');
+
+/** Recognisable markup: a known element that closes, or one cut off short. */
+const hasElement = (text: string): boolean => {
+  const at = text.search(HTML_ELEMENT);
+  return at !== -1 && (text.indexOf('>', at) !== -1 || HTML_ELEMENT_START.test(text));
+};
 
 function decodeEntities(text: string): string {
   return text.replace(/&(#\d+|#x[0-9a-f]+|[a-z]+);/gi, (whole, name: string) => {
@@ -287,12 +302,12 @@ function decodeEntities(text: string): string {
 export function looksLikeHtml(text: string): boolean {
   let candidate = text;
   for (let i = 0; i < 2; i++) {
-    if (HTML_ELEMENT.test(candidate) || HTML_ELEMENT_START.test(candidate)) return true;
+    if (hasElement(candidate)) return true;
     const decoded = decodeEntities(candidate);
     if (decoded === candidate) break;
     candidate = decoded;
   }
-  return HTML_ELEMENT.test(candidate) || HTML_ELEMENT_START.test(candidate);
+  return hasElement(candidate);
 }
 
 /** Enough HTML-to-text for 200 characters of preview. The reader gets the real
@@ -308,22 +323,60 @@ export function htmlToText(html: string): string {
     source = decoded;
   }
 
-  return source
-    // `$` deliberately handles a truncated preview that ends inside a style or
-    // script block. Empty is preferable to showing CSS or JavaScript as mail.
-    .replace(/<(script|style|head)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, ' ')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
+  source = dropBlocks(source)
     .replace(/<br\s*\/?>/gi, ' ')
-    .replace(/<\/(p|div|tr|li|h[1-6])>/gi, ' ')
-    .replace(/<[^>]+>/g, '')
-    // Stored previews are length-capped, so the last tag may have lost its `>`.
-    .replace(/<[^>]*$/g, '')
-    .replace(/&(#\d+|#x[0-9a-f]+|[a-z]+);/gi, (whole) => decodeEntities(whole))
+    .replace(/<\/(p|div|tr|li|h[1-6])>/gi, ' ');
+
+  // Up to the last `>` every tag closes. Past it, a `<` is a tag that lost its
+  // end to the length cap, and nothing after it is text.
+  const end = source.lastIndexOf('>') + 1;
+  const tail = source.slice(end);
+  const cut = tail.indexOf('<');
+  return decodeEntities(source.slice(0, end).replace(/<[^>]+>/g, '') + (cut === -1 ? tail : tail.slice(0, cut)))
     .replace(/\s+/g, ' ')
     .trim();
 }
 
+/**
+ * Remove comments, and `script`, `style` and `head` with their contents.
+ *
+ * A block that never closes runs to the end: the text was probably truncated
+ * inside it, and an empty preview is preferable to showing CSS or JavaScript as
+ * mail. An unclosed comment is left for the tag strip.
+ */
+function dropBlocks(html: string): string {
+  const open = /<(script|style|head)\b|<!--/gi;
+  let out = '';
+  let from = 0;
+  let commentsClose = true;
+  for (let m = open.exec(html); m; m = open.exec(html)) {
+    const name = m[1];
+    let end: number;
+    if (name) {
+      const body = html.indexOf('>', m.index);
+      if (body === -1) break;
+      const close = new RegExp(`</${name}\\s*>`, 'gi');
+      close.lastIndex = body + 1;
+      end = close.exec(html) ? close.lastIndex : html.length;
+    } else {
+      const close = commentsClose ? html.indexOf('-->', m.index + 4) : -1;
+      if (close === -1) {
+        commentsClose = false;
+        continue;
+      }
+      end = close + 3;
+    }
+    out += `${html.slice(from, m.index)} `;
+    from = end;
+    open.lastIndex = end;
+  }
+  return out + html.slice(from);
+}
+
 export const PREVIEW_CHARS = 200;
+/** Text read to find a preview. Two hundred characters never need more, and a
+ *  body can be 30 MB. */
+const PREVIEW_INPUT_MAX = 512 * 1024;
 
 /**
  * Trim to preview length.
@@ -332,7 +385,8 @@ export const PREVIEW_CHARS = 200;
  * dropped first: a preview made of the message you already read tells you
  * nothing about the reply.
  */
-export function toPreview(text: string, isHtml: boolean): string {
+export function toPreview(input: string, isHtml: boolean): string {
+  const text = input.slice(0, PREVIEW_INPUT_MAX);
   const containsHtml = isHtml || looksLikeHtml(text);
   let body = containsHtml ? htmlToText(text) : text;
   if (!containsHtml) {
@@ -342,8 +396,8 @@ export function toPreview(text: string, isHtml: boolean): string {
       .join('\n');
   }
   body = body
-    .replace(/^\s*On .{0,120}wrote:\s*$/gim, '')
-    .replace(/^\s*-{2,}\s*(Original Message|Forwarded message)\s*-{2,}\s*$/gim, '')
+    .replace(/^[^\S\r\n]*On .{0,120}wrote:[^\S\r\n]*$/gim, '')
+    .replace(/^[^\S\r\n]*-{2,}[^\S\r\n]*(Original Message|Forwarded message)[^\S\r\n]*-{2,}[^\S\r\n]*$/gim, '')
     .replace(/\s+/g, ' ')
     .trim();
   return body.length > PREVIEW_CHARS ? `${body.slice(0, PREVIEW_CHARS - 1).trimEnd()}…` : body;

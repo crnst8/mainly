@@ -151,7 +151,8 @@ export function MessageBody({
     if (shadowRef.current?.host !== host) shadowRef.current = host.attachShadow({ mode: 'open' });
     const root = shadowRef.current;
 
-    root.innerHTML = `<style>${SHADOW_CSS}</style><div class="mail">${sanitiseBody(html)}</div>`;
+    root.innerHTML = `<style>${SHADOW_CSS}</style><div class="mail"></div>`;
+    root.querySelector('.mail')!.append(sanitiseBody(html));
 
     // Also make plaintext URLs links. Existing and generated links open
     // externally, never with a window.opener handle.

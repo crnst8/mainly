@@ -10,8 +10,7 @@
 import { ImapFlow, type Logger } from 'imapflow';
 import { config } from '../config.ts';
 import { open } from '../lib/crypto.ts';
-import { upstream } from '../lib/errors.ts';
-import { assertPublicHost } from '../lib/net-guard.ts';
+import { publicAddress } from '../lib/net-guard.ts';
 
 export interface AccountCredentials {
   id: string;
@@ -30,26 +29,21 @@ const inFlight = new Map<string, number>();
 let globalInFlight = 0;
 
 /**
- * Resolve a mail hostname to its override address, if configured.
+ * Where to connect for a mail hostname. Every IMAP and SMTP connection goes
+ * through here: sync, the account wizard, sending and mailto unsubscribes.
  *
- * This is what lets traffic go over Tailscale while TLS still validates: the
+ * `MAIL_HOST_OVERRIDE` wins, and is not checked: the operator wrote it. It is
+ * what lets traffic go over Tailscale while TLS still validates — the
  * connection targets the private address, but SNI and certificate checking use
  * the real hostname. See docs/architecture.md.
- */
-function resolveHost(host: string): { host: string; servername: string } {
-  const override = config.imap.hostOverrides.get(host);
-  return override ? { host: override, servername: host } : { host, servername: host };
-}
-
-/**
- * Guards every path that connects to a user-supplied mail server.
  *
- * Async because it resolves the name first. It used to be a synchronous match
- * against the *string*, which meant `2130706433`, `0x7f000001` and any public
- * DNS record pointing at 127.0.0.1 walked straight through it. See net-guard.ts.
+ * Any other host came from a user, so it is resolved, judged, and dialled by
+ * the address that was judged. Passing the name on would have it resolved a
+ * second time, by when it may answer differently. See net-guard.ts.
  */
-export async function assertHostAllowed(host: string): Promise<void> {
-  await assertPublicHost(host, `The mail server ${host}`);
+export async function dialTarget(host: string): Promise<{ host: string; servername: string }> {
+  const override = config.imap.hostOverrides.get(host);
+  return { host: override ?? (await publicAddress(host, `The mail server ${host}`)), servername: host };
 }
 
 /* ── What the server said no to ────────────────────────────────────────────── */
@@ -108,13 +102,17 @@ export function takeRefusal(client: ImapFlow): string | null {
 }
 
 export async function connect(creds: AccountCredentials): Promise<ImapFlow> {
-  const { host, servername } = resolveHost(creds.imapHost);
+  const { host, servername } = await dialTarget(creds.imapHost);
 
   const refusal: Refusal = { text: null };
   const client = new ImapFlow({
     host,
     port: creds.imapPort,
     secure: creds.imapSecurity === 'tls',
+    // Required, not preferred. Left to itself imapflow signs in unencrypted when
+    // the server does not offer STARTTLS, and anyone on the path can remove the
+    // offer. It has to be said here because the LOGIN happens inside connect().
+    ...(creds.imapSecurity === 'starttls' ? { doSTARTTLS: true } : {}),
     servername,
     auth: {
       user: creds.username,
@@ -148,10 +146,6 @@ export async function connect(creds: AccountCredentials): Promise<ImapFlow> {
   });
 
   await client.connect();
-  if (creds.imapSecurity === 'starttls' && !client.secureConnection) {
-    await client.logout();
-    throw upstream('Server did not upgrade the connection to TLS');
-  }
   return client;
 }
 
@@ -213,8 +207,10 @@ const UNREACHABLE = new Set([
 ]);
 
 export function isUnreachable(err: unknown): boolean {
-  const code = (err as { code?: unknown } | null)?.code;
-  return typeof code === 'string' && UNREACHABLE.has(code);
+  // The guard reports a failed lookup as its own error, with the resolver's
+  // underneath.
+  const { code, cause } = (err ?? {}) as { code?: unknown; cause?: { code?: unknown } };
+  return [code, cause?.code].some((c) => typeof c === 'string' && UNREACHABLE.has(c));
 }
 
 async function waitForSlot(accountId: string): Promise<void> {

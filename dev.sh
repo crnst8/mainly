@@ -45,6 +45,7 @@ random_b64() {
 
 if [[ ! -f "$ENV_FILE" ]]; then
   say "creating $ENV_FILE with generated secrets"
+  ( umask 077; : > "$ENV_FILE" )
   cat > "$ENV_FILE" <<EOF
 APP_ORIGIN=http://localhost:${WEB_PORT}
 PORT=${API_PORT}

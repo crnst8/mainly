@@ -13,13 +13,18 @@
  *  passes whatever server.ts happens to be doing. No database is touched, so it
  *  runs with the fast checks rather than behind Postgres. */
 
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const web = mkdtempSync(join(tmpdir(), 'mainly-webroot-'));
 mkdirSync(join(web, 'assets'));
-writeFileSync(join(web, 'index.html'), '<!doctype html><title>mainly</title>');
+const INLINE = "document.documentElement.dataset.theme = 'dark';";
+writeFileSync(
+  join(web, 'index.html'),
+  `<!doctype html><title>mainly</title><script>${INLINE}</script><script type="module" src="/assets/index-abc123.js"></script>`,
+);
 writeFileSync(join(web, 'assets', 'index-abc123.js'), 'console.log(0)');
 
 /* The traversal target: a real file one level above the served root. */
@@ -61,6 +66,18 @@ const check = (name, ok, detail) => {
     r.headers['cache-control'] === 'public, max-age=31536000, immutable',
     r.headers['cache-control'],
   );
+}
+
+/* A script that got past the mail sanitiser must not run, and the page's own
+   inline script must. */
+{
+  const csp = (await get('/index.html')).headers['content-security-policy'] ?? '';
+  const scripts = csp.split(';').find((d) => d.trim().startsWith('script-src ')) ?? '';
+  const hash = createHash('sha256').update(INLINE).digest('base64');
+  check('inline scripts are not allowed at large', !!scripts && !scripts.includes('unsafe'), scripts);
+  check("the page's own inline script is allowed by hash", scripts.includes(`'sha256-${hash}'`), scripts);
+  check('only that one is', scripts.match(/sha256-/g)?.length === 1, scripts);
+  check('inline handlers are refused', csp.includes("script-src-attr 'none'"), csp);
 }
 
 /* wildcard:false means static claims only paths that exist; the notFound

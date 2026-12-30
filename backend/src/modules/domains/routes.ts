@@ -159,7 +159,7 @@ export async function domainRoutes(app: FastifyInstance): Promise<void> {
    */
   app.post<{ Body: { host?: string; port?: number } }>(
     '/domains/host-key',
-    { config: { sessionOnly: true } },
+    { config: { rateLimit: { max: 30, timeWindow: '1 hour' }, sessionOnly: true } },
     async (req) => {
       const host = req.body?.host?.trim();
       if (!host) throw badRequest('A host is required');

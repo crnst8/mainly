@@ -1,3 +1,22 @@
+## 1.7.0 — 2026-12-30
+
+A security release. Update with `./mainly.sh update`.
+
+- fix(security): a crafted message could get an event handler past the HTML sanitiser; cleaning now happens in one pass on the server and again on parsed nodes in the browser
+- fix(security): the page's Content-Security-Policy no longer allows inline scripts, beyond the one it names by hash
+- fix(security): remote images could load without being asked for, through list styles, escaped CSS or quotes in the address
+- fix(security): a crafted message could stall the server for seconds to minutes while its preview was made
+- fix(security): a sender's display name could add recipients to your reply
+- fix(security): a draft could be pointed at another user's account and sent from it
+- fix(security): accounts set to STARTTLS refuse a server that does not offer it, before the password is sent
+- fix(security): connections to mail servers, unsubscribe links, logos and model providers go to the address that was checked, so a changing DNS answer cannot redirect them
+- fix(security): signing out, or revoking a token, also ends event streams that are already open
+- fix(security): mailto unsubscribes go to exactly one address, with a short subject and body
+- change: API tokens can no longer send drafts, and the 200-message cap applies in the API as well as the MCP tools
+- chore: dependency updates that clear every known advisory; newer Node 26 image
+
+Message bodies already cached are cleared once, by migration 020, and fetched again when you open them.
+
 ## 1.6.0 — 2026-11-16
 
 - feat: mail hook — your Dovecot server tells mainly which mailboxes changed, as they change (`./mainly.sh hook connect <ssh-host>`)

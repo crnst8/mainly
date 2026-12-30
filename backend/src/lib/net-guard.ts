@@ -12,10 +12,17 @@
  * The rule this adds on top of ip.ts: a **name is resolved before it is judged**,
  * and *every* answer is checked. Nothing about `localtest.me` looks like
  * 127.0.0.1 until you ask a resolver.
+ *
+ * And a name is not resolved *again* to connect. `publicAddress` returns the
+ * address that was judged, for the mail connections to dial with the hostname
+ * kept for TLS; `checkedLookup` is the same judgement inside a socket's own
+ * lookup, for HTTP (guarded-fetch.ts). `assertPublicHost` alone is for refusing
+ * bad input early, with a useful message, not for protecting a connection.
  */
 
+import { lookup as lookupCallback } from 'node:dns';
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { isIP, type LookupFunction } from 'node:net';
 
 import { config } from '../config.ts';
 import { badRequest, upstream } from './errors.ts';
@@ -33,7 +40,13 @@ export { bareHost, isPrivateAddress };
  * saying to what is the kind of message that gets a bug report instead of a fix.
  */
 export async function assertPublicHost(host: string, label = 'that address'): Promise<void> {
-  if (config.imap.allowPrivateHosts) return;
+  await publicAddress(host, label);
+}
+
+/** The same check, returning the address to connect to. With private hosts
+ *  allowed there is nothing to check, and the name is returned as it is. */
+export async function publicAddress(host: string, label = 'that address'): Promise<string> {
+  if (config.imap.allowPrivateHosts) return host;
 
   const bare = bareHost(host.trim());
   if (!bare) throw badRequest(`No host given for ${label}.`);
@@ -47,18 +60,36 @@ export async function assertPublicHost(host: string, label = 'that address'): Pr
     ? [bare]
     : await lookup(bare, { all: true })
         .then((rows) => rows.map((r) => r.address))
-        .catch(() => {
-          throw upstream(`Could not resolve ${bare}.`);
+        .catch((cause: Error) => {
+          // The cause keeps the resolver's code, which is how sync tells an
+          // unreachable host from a refused one.
+          throw Object.assign(upstream(`Could not resolve ${bare}.`), { cause });
         });
 
   // Every answer, not the first: a name with one public and one loopback record
   // must not pass on a coin flip.
-  for (const address of addresses) {
-    if (isPrivateAddress(address)) {
-      throw badRequest(
-        `${label} points at a private or reserved address (${address}). Refusing to connect. ` +
-          'Set ALLOW_PRIVATE_IMAP_HOSTS=true if this is a server on your own network.',
-      );
-    }
-  }
+  for (const address of addresses) if (isPrivateAddress(address)) throw refusal(label, address);
+  // The resolver orders answers by what this machine can reach, so the first
+  // is the one to dial.
+  return addresses[0]!;
+}
+
+const refusal = (label: string, address: string) =>
+  badRequest(
+    `${label} points at a private or reserved address (${address}). Refusing to connect. ` +
+      'Set ALLOW_PRIVATE_IMAP_HOSTS=true if this is a server on your own network.',
+  );
+
+/** `assertPublicHost` as a socket `lookup`: the addresses handed to the
+ *  connection are the ones that were checked. */
+export function checkedLookup(label: string): LookupFunction {
+  return (hostname, options, callback) => {
+    lookupCallback(hostname, { ...options, all: true }, (err, rows) => {
+      if (err) return callback(err, '', 0);
+      const bad = config.imap.allowPrivateHosts ? undefined : rows.find((r) => isPrivateAddress(r.address));
+      if (bad) return callback(refusal(label, bad.address), '', 0);
+      if (options.all) return callback(null, rows);
+      callback(null, rows[0]!.address, rows[0]!.family);
+    });
+  };
 }

@@ -24,7 +24,7 @@ import { OPENCODE_GO_CHAT, OPENCODE_GO_MODEL, OPENCODE_GO_MODELS, config } from 
 import type { Addr } from '../contract/types.ts';
 import { one, query } from '../db/index.ts';
 import { open, seal } from '../lib/crypto.ts';
-import { assertPublicHost } from '../lib/net-guard.ts';
+import { guardedFetch, ResponseTooLarge } from '../lib/guarded-fetch.ts';
 
 export interface LlmMessage {
   from: Addr;
@@ -359,29 +359,25 @@ export function clientHeaders(url: string, userId: string | null): Record<string
 async function request(
   provider: Provider,
   url: string,
-  init: RequestInit,
+  init: { method: string; headers?: Record<string, string>; body?: string },
   userId: string | null = null,
   maxBytes = MAX_RESPONSE_BYTES,
 ): Promise<unknown> {
   const { timeoutMs } = config.filter.llm;
   const { key } = provider;
-  // A user's own URL is checked on every request, as pool.ts checks a mail
-  // server on every connection: a name that resolved publicly when it was
-  // saved can resolve to this server's network later.
-  if (provider.source === 'own') {
-    try {
-      await assertPublicHost(new URL(url).hostname, 'The model provider');
-    } catch (err) {
-      throw new LlmError((err as Error).message);
-    }
-  }
-  let res: Response;
+  let res;
   try {
-    res = await fetch(url, {
+    res = await guardedFetch(url, {
       ...init,
-      // The key goes to the configured host and nowhere else.
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
+      // A redirect is not followed, so the key goes to the configured host and
+      // nowhere else.
+      timeoutMs,
+      maxBytes,
+      label: 'The model provider',
+      // A user's own URL is checked on every request: a name that resolved
+      // publicly when it was saved can resolve to this server's network later.
+      // The operator's own may well be on loopback.
+      guard: provider.source === 'own',
       headers: {
         ...init.headers,
         ...clientHeaders(url, userId),
@@ -391,30 +387,10 @@ async function request(
     });
   } catch (err) {
     const e = err as Error;
+    if (e instanceof ResponseTooLarge) throw new LlmError('The provider sent an oversized response');
     throw new LlmError(e.name === 'TimeoutError' ? `No answer within ${timeoutMs / 1000}s` : e.message);
   }
-  // Bound bytes while reading: checking text() afterwards has already
-  // buffered an arbitrarily large provider response.
-  const reader = res.body?.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  if (reader) {
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > maxBytes) {
-          await reader.cancel();
-          throw new LlmError('The provider sent an oversized response');
-        }
-        chunks.push(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
-  const raw = Buffer.concat(chunks).toString('utf8');
+  const raw = res.body.toString('utf8');
   let json: unknown = null;
   try {
     json = raw ? JSON.parse(raw) : null;
@@ -423,7 +399,7 @@ async function request(
   }
   if (!res.ok) {
     const message =
-      (json as { error?: { message?: string } } | null)?.error?.message ?? raw.slice(0, 200) ?? res.statusText;
+      (json as { error?: { message?: string } } | null)?.error?.message ?? raw.slice(0, 200);
     throw new LlmError(`${res.status} ${line(String(message), 200)}`);
   }
   return json;

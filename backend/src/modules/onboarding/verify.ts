@@ -15,7 +15,7 @@ import { ImapFlow } from 'imapflow';
 import nodemailer from 'nodemailer';
 import { config } from '../../config.ts';
 import type { ServerConfig, VerifyResult } from '../../contract/types.ts';
-import { assertHostAllowed } from '../../sync/pool.ts';
+import { dialTarget } from '../../sync/pool.ts';
 
 export interface VerifyInput {
   address: string;
@@ -25,19 +25,21 @@ export interface VerifyInput {
 }
 
 export async function verify(input: VerifyInput): Promise<VerifyResult> {
-  await assertHostAllowed(input.imap.host);
-  await assertHostAllowed(input.smtp.host);
+  // Before either connection, so a refused host is an error on the request
+  // rather than half of a result.
+  const imapTarget = await dialTarget(input.imap.host);
+  const smtpTarget = await dialTarget(input.smtp.host);
 
   // Run both in parallel — they are independent, and the wizard waits on the
   // slower of the two rather than their sum.
   const [imap, smtp] = await Promise.all([
-    verifyImap(input).catch((err: Error) => ({
+    verifyImap(input, imapTarget).catch((err: Error) => ({
       ok: false,
       error: explain(err),
       latencyMs: null,
       capabilities: [] as string[],
     })),
-    verifySmtp(input).catch((err: Error) => ({ ok: false, error: explain(err), latencyMs: null })),
+    verifySmtp(input, smtpTarget).catch((err: Error) => ({ ok: false, error: explain(err), latencyMs: null })),
   ]);
 
   return { imap, smtp };
@@ -83,15 +85,17 @@ function explain(err: Error): string {
   }
 }
 
-async function verifyImap(input: VerifyInput): Promise<VerifyResult['imap']> {
+type Target = Awaited<ReturnType<typeof dialTarget>>;
+
+async function verifyImap(input: VerifyInput, { host, servername }: Target): Promise<VerifyResult['imap']> {
   const started = performance.now();
-  const servername = input.imap.host;
-  const host = config.imap.hostOverrides.get(servername) ?? servername;
 
   const client = new ImapFlow({
     host,
     port: input.imap.port,
     secure: input.imap.security === 'tls',
+    // See pool.ts connect(): without this the password can go out in the clear.
+    ...(input.imap.security === 'starttls' ? { doSTARTTLS: true } : {}),
     servername,
     auth: { user: input.imap.username || input.address, pass: input.password },
     logger: false,
@@ -121,10 +125,8 @@ async function verifyImap(input: VerifyInput): Promise<VerifyResult['imap']> {
   }
 }
 
-async function verifySmtp(input: VerifyInput): Promise<VerifyResult['smtp']> {
+async function verifySmtp(input: VerifyInput, { host, servername }: Target): Promise<VerifyResult['smtp']> {
   const started = performance.now();
-  const servername = input.smtp.host;
-  const host = config.imap.hostOverrides.get(servername) ?? servername;
 
   const transport = nodemailer.createTransport({
     host,

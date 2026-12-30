@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import https from 'node:https';
+import type { AddressInfo } from 'node:net';
+import test, { type TestContext } from 'node:test';
 
 process.env.DATABASE_URL = 'postgres://filter-test/none';
 process.env.SECRET_KEY = Buffer.alloc(32).toString('base64');
@@ -10,49 +13,84 @@ const { buildPrompt, classify, listModels, normaliseBaseUrl, ownProvider, pickMo
 
 const opencode = ownProvider(null, 'test-only');
 
+/**
+ * Answers every https request from a local server, so the real transport runs
+ * and no request leaves the machine. Returns the URLs asked for.
+ */
+async function answer(t: TestContext, handler: (req: IncomingMessage, res: ServerResponse) => void): Promise<string[]> {
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const { port } = server.address() as AddressInfo;
+  const urls: string[] = [];
+  t.mock.method(https, 'request', (url: URL, opts: http.RequestOptions, cb: (res: IncomingMessage) => void) => {
+    urls.push(url.href);
+    const { lookup: _guard, ...rest } = opts;
+    return http.request(`http://127.0.0.1:${port}${url.pathname}`, rest, cb);
+  });
+  return urls;
+}
+
+const json = (res: ServerResponse, body: unknown, status = 200) => {
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(body));
+};
+
 test('model discovery validates the provider shape and deduplicates ids', async (t) => {
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [{ id: 'b' }, { id: 'a' }, { id: 'b' }, {}, { id: '' }] }));
+  let data: unknown = [{ id: 'b' }, { id: 'a' }, { id: 'b' }, {}, { id: '' }];
+  await answer(t, (_req, res) => json(res, { data }));
   assert.deepEqual(await listModels(opencode), ['a', 'b']);
-  t.mock.restoreAll();
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: {} }));
+  data = {};
   await assert.rejects(listModels(opencode), /unreadable model list/);
 });
 
 const sample = { from: { name: null, address: 'a@b.example' }, subject: 's', preview: 'p', addressed: 'direct' as const, bulk: false };
 
 test('oversized provider streams are cancelled before being fully buffered', async (t) => {
-  let cancelled = false;
-  let reads = 0;
-  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
-    pull(controller) { reads++; controller.enqueue(new Uint8Array(128 * 1024)); },
-    cancel() { cancelled = true; },
-  })));
+  let sent = 0;
+  const closed = new Promise<void>((resolve) => {
+    void answer(t, (_req, res) => {
+      const chunk = Buffer.alloc(128 * 1024);
+      const more = () => {
+        while (!res.destroyed && res.write(chunk)) sent += chunk.length;
+      };
+      res.on('drain', more);
+      res.on('close', resolve);
+      more();
+    });
+  });
+  await new Promise((resolve) => setImmediate(resolve));
   await assert.rejects(classify(opencode, 'u', 'm', [sample], []), /oversized response/);
-  assert.equal(cancelled, true);
-  assert.ok(reads <= 4);
+  await closed;
+  // The rest is what the kernel's socket buffers took before the reset.
+  assert.ok(sent < 16 * 1024 * 1024, `${sent} bytes`);
 });
 
 test('a large model list is read in full', async (t) => {
   // OpenRouter's list is over 800 KB; the chat answer limit used to refuse it,
   // and the refusal read as the key being rejected.
   const data = Array.from({ length: 900 }, (_, i) => ({ id: `vendor/model-${i}`, description: 'x'.repeat(1000) }));
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ data }));
+  await answer(t, (_req, res) => json(res, { data }));
   assert.equal((await listModels(ownProvider('https://1.1.1.1/v1', 'k'))).length, 900);
 });
 
 test('an OpenRouter key is checked against /key, since its model list is public', async (t) => {
-  const urls: string[] = [];
-  t.mock.method(globalThis, 'fetch', async (url: string) => {
-    urls.push(url);
-    return url.endsWith('/key')
-      ? Response.json({ error: { message: 'User not found.', code: 401 } }, { status: 401 })
-      : Response.json({ data: [{ id: 'minimax/minimax-m3.1-flash' }] });
-  });
-  // Server-sourced, so no DNS lookup of openrouter.ai happens in a unit test;
-  // the key check depends on the host, not on whose provider it is.
-  const openrouter = { ...ownProvider('https://openrouter.ai/api/v1', 'sk-or-v1-wrong'), source: 'server' as const };
-  await assert.rejects(verifyProvider(openrouter), /401 User not found/);
-  assert.deepEqual(urls.slice(-2), ['https://openrouter.ai/api/v1/models', 'https://openrouter.ai/api/v1/key']);
+  const urls = await answer(t, (req, res) =>
+    req.url!.endsWith('/key')
+      ? json(res, { error: { message: 'User not found.', code: 401 } }, 401)
+      : json(res, { data: [{ id: 'minimax/minimax-m3.1-flash' }] }),
+  );
+  await assert.rejects(verifyProvider(ownProvider('https://openrouter.ai/api/v1', 'sk-or-v1-wrong')), /401 User not found/);
+  assert.deepEqual(urls, ['https://openrouter.ai/api/v1/models', 'https://openrouter.ai/api/v1/key']);
+});
+
+test('a redirect is an error, so the key never follows one', async (t) => {
+  const urls = await answer(t, (_req, res) => res.writeHead(302, { location: 'https://elsewhere.example/' }).end());
+  await assert.rejects(listModels(opencode), /^Error: 302/);
+  assert.equal(urls.length, 1);
 });
 
 test('a default model is picked from what the provider offers', () => {
@@ -80,20 +118,27 @@ test('a user-typed base URL is normalised or refused', () => {
 });
 
 test('a user-typed URL on a private address is refused before any request', async (t) => {
-  const fetched = t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [] }));
-  await assert.rejects(listModels(ownProvider('http://127.0.0.1:11434/v1', '')), /private or reserved/);
-  assert.equal(fetched.mock.callCount(), 0);
+  let requests = 0;
+  const server = http.createServer((_req, res) => {
+    requests++;
+    json(res, { data: [] });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address() as AddressInfo;
+  for (const host of ['127.0.0.1', 'localhost', '2130706433']) {
+    await assert.rejects(listModels(ownProvider(`http://${host}:${port}/v1`, '')), /private or reserved/, host);
+  }
+  assert.equal(requests, 0);
 });
 
 test('an empty key sends no authorization header; a key goes as a bearer token', async (t) => {
-  const seen: Headers[] = [];
-  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
-    seen.push(new Headers(init.headers));
-    return Response.json({ choices: [{ message: { content: '{"results":[{"n":1,"filter":false,"confidence":0.9}]}' } }] });
+  const seen: (string | undefined)[] = [];
+  await answer(t, (req, res) => {
+    seen.push(req.headers.authorization);
+    json(res, { choices: [{ message: { content: '{"results":[{"n":1,"filter":false,"confidence":0.9}]}' } }] });
   });
-  const message = { from: { name: null, address: 'a@b.example' }, subject: 's', preview: 'p', addressed: 'direct' as const, bulk: false };
-  await classify(ownProvider('https://1.1.1.1/v1', ''), 'u', 'm', [message], []);
-  await classify(opencode, 'u', 'm', [message], []);
-  assert.equal(seen[0]!.has('authorization'), false);
-  assert.equal(seen[1]!.get('authorization'), 'Bearer test-only');
+  await classify(ownProvider('https://1.1.1.1/v1', ''), 'u', 'm', [sample], []);
+  await classify(opencode, 'u', 'm', [sample], []);
+  assert.deepEqual(seen, [undefined, 'Bearer test-only']);
 });
